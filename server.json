@@ -1,0 +1,18 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-07-09/server.schema.json",
+  "name": "com.tryspawnai/spawn-ai",
+  "title": "Spawn AI Marketing & 1080p UGC Agent",
+  "description": "Always-on AI marketing & native 1080p UGC ad studio: live website Meta/GEO audits, director-grade multi-angle UGC scripts, and custom ad pack requests.",
+  "version": "1.0.0",
+  "websiteUrl": "https://tryspawnai.com",
+  "repository": {
+    "url": "https://github.com/bluematter/spawn-mcp",
+    "source": "github"
+  },
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://tryspawnai.com/mcp"
+    }
+  ]
+}

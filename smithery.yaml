@@ -1,0 +1,5 @@
+runtime: "remote"
+url: "https://tryspawnai.com/mcp"
+startCommand:
+  type: http
+  url: "https://tryspawnai.com/mcp"
