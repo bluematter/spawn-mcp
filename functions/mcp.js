@@ -15,13 +15,14 @@
 import {
   FIELD_LIMITS,
   assertPublicHttpUrl,
+  defaultResolveHost,
   enforceLeadRateLimit,
   fetchPublicUrl,
   getClientIp,
   getLeadWorkerUrl,
   requireString,
   validateLeadArgs,
-} from './_lib/lead-guard.js';
+} from '../lib/lead-guard.js';
 
 const SERVER_INFO = {
   name: 'spawn-ai',
@@ -201,22 +202,33 @@ function extractMeta(html) {
   return { title, desc, h1, ogImage, jsonLd, metaPixel, ga4, posthog, bodySnippet };
 }
 
-async function fetchSafe(urlStr, timeoutMs = 6500) {
+async function fetchSafe(urlStr, timeoutMs = 6500, resolveHost = defaultResolveHost) {
   try {
-    return await fetchPublicUrl(urlStr, timeoutMs);
+    return await fetchPublicUrl(urlStr, timeoutMs, resolveHost);
   } catch (err) {
     return { ok: false, status: 0, text: '', error: String(err?.message || err) };
   }
 }
 
+function createCachedResolver(baseResolve = defaultResolveHost) {
+  const cache = new Map();
+  return async (host) => {
+    if (!cache.has(host)) {
+      cache.set(host, baseResolve(host));
+    }
+    return cache.get(host);
+  };
+}
+
 async function runAudit(websiteUrl) {
-  const u = await assertPublicHttpUrl(websiteUrl);
+  const resolveHost = createCachedResolver();
+  const u = await assertPublicHttpUrl(websiteUrl, resolveHost);
   const origin = u.origin;
 
   const [homeRes, robotsRes, llmsRes] = await Promise.all([
-    fetchSafe(u.toString()),
-    fetchSafe(`${origin}/robots.txt`, 4000),
-    fetchSafe(`${origin}/llms.txt`, 4000),
+    fetchSafe(u.toString(), 6500, resolveHost),
+    fetchSafe(`${origin}/robots.txt`, 4000, resolveHost),
+    fetchSafe(`${origin}/llms.txt`, 4000, resolveHost),
   ]);
 
   if (!homeRes.ok && !homeRes.text) {
@@ -598,6 +610,12 @@ export async function onRequestPost(context) {
   };
 
   if (Array.isArray(body)) {
+    if (body.length > 5) {
+      return new Response(
+        JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Batch size exceeds limit of 5' } }),
+        { status: 400, headers: baseHeaders }
+      );
+    }
     const out = [];
     for (const msg of body) {
       const r = await handleJsonRpc(msg, env, request);
