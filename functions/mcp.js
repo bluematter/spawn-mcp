@@ -12,6 +12,18 @@
  *  4. get_spawn_samples_and_pricing - Returns live 1080p samples, flat pricing & CMO suite capabilities
  */
 
+import {
+  FIELD_LIMITS,
+  assertPublicHttpUrl,
+  defaultResolveHost,
+  enforceLeadRateLimit,
+  fetchPublicUrl,
+  getClientIp,
+  getLeadWorkerUrl,
+  requireString,
+  validateLeadArgs,
+} from '../lib/lead-guard.js';
+
 const SERVER_INFO = {
   name: 'spawn-ai',
   title: 'Spawn AI Marketing & 1080p UGC Agent',
@@ -162,25 +174,6 @@ const RESOURCES = [
   },
 ];
 
-function normalizePublicUrl(raw) {
-  let s = String(raw || '').trim();
-  if (!s) throw new Error('website_url is required');
-  if (!/^https?:\/\//i.test(s)) s = 'https://' + s;
-  const u = new URL(s);
-  if (!['http:', 'https:'].includes(u.protocol)) throw new Error('Only http/https URLs are supported');
-  const host = u.hostname.toLowerCase();
-  if (
-    host === 'localhost' ||
-    host.endsWith('.local') ||
-    host.endsWith('.internal') ||
-    /^(\d{1,3}\.){3}\d{1,3}$/.test(host) ||
-    host.includes(':')
-  ) {
-    throw new Error('Private or IP-literal hosts are not permitted');
-  }
-  return u;
-}
-
 function stripTags(html) {
   return String(html || '')
     .replace(/<script[\s\S]*?<\/script>/gi, ' ')
@@ -209,35 +202,33 @@ function extractMeta(html) {
   return { title, desc, h1, ogImage, jsonLd, metaPixel, ga4, posthog, bodySnippet };
 }
 
-async function fetchSafe(urlStr, timeoutMs = 6500) {
-  const ctrl = new AbortController();
-  const id = setTimeout(() => ctrl.abort(), timeoutMs);
+async function fetchSafe(urlStr, timeoutMs = 6500, resolveHost = defaultResolveHost) {
   try {
-    const res = await fetch(urlStr, {
-      redirect: 'follow',
-      signal: ctrl.signal,
-      headers: {
-        'User-Agent': 'SpawnAI-MCP-Audit/1.0 (+https://tryspawnai.com/mcp-docs/)',
-        Accept: 'text/html,text/plain,*/*',
-      },
-    });
-    const text = await res.text();
-    return { ok: res.ok, status: res.status, text: text.slice(0, 400000) };
+    return await fetchPublicUrl(urlStr, timeoutMs, resolveHost);
   } catch (err) {
     return { ok: false, status: 0, text: '', error: String(err?.message || err) };
-  } finally {
-    clearTimeout(id);
   }
 }
 
+function createCachedResolver(baseResolve = defaultResolveHost) {
+  const cache = new Map();
+  return async (host) => {
+    if (!cache.has(host)) {
+      cache.set(host, baseResolve(host));
+    }
+    return cache.get(host);
+  };
+}
+
 async function runAudit(websiteUrl) {
-  const u = normalizePublicUrl(websiteUrl);
+  const resolveHost = createCachedResolver();
+  const u = await assertPublicHttpUrl(websiteUrl, resolveHost);
   const origin = u.origin;
 
   const [homeRes, robotsRes, llmsRes] = await Promise.all([
-    fetchSafe(u.toString()),
-    fetchSafe(`${origin}/robots.txt`, 4000),
-    fetchSafe(`${origin}/llms.txt`, 4000),
+    fetchSafe(u.toString(), 6500, resolveHost),
+    fetchSafe(`${origin}/robots.txt`, 4000, resolveHost),
+    fetchSafe(`${origin}/llms.txt`, 4000, resolveHost),
   ]);
 
   if (!homeRes.ok && !homeRes.text) {
@@ -312,17 +303,28 @@ async function runAudit(websiteUrl) {
 }
 
 async function runUgcBrief(websiteUrl, targetCustomer, style = 'multi_angle_director') {
-  const u = normalizePublicUrl(websiteUrl);
+  const u = await assertPublicHttpUrl(websiteUrl);
+  const audienceInput =
+    targetCustomer == null || targetCustomer === ''
+      ? ''
+      : requireString(targetCustomer, 'target_customer', { max: FIELD_LIMITS.target_customer, allowNewlines: true });
+  let styleValue = 'multi_angle_director';
+  if (style != null && style !== '') {
+    styleValue = requireString(style, 'style', { required: true, max: FIELD_LIMITS.style });
+    if (!['multi_angle_director', 'raw_car_rant', 'founder_teardown'].includes(styleValue)) {
+      throw new Error('style is invalid');
+    }
+  }
   const homeRes = await fetchSafe(u.toString());
   const meta = homeRes.text ? extractMeta(homeRes.text) : { title: u.hostname, h1: '', desc: '' };
   const brand = (meta.title || u.hostname).split(/[|\-–—:]/)[0].trim();
   const valueProp = meta.h1 || meta.desc || `what ${brand} builds`;
-  const audience = targetCustomer || 'busy business owners and decision-makers';
+  const audience = audienceInput || 'busy business owners and decision-makers';
 
   return {
     brand,
     website_url: u.toString(),
-    style,
+    style: styleValue,
     target_customer: audience,
     technical_standard: {
       resolution: '1080x1920 @ 30fps (native 1080p render, never 720p upscaled)',
@@ -349,22 +351,21 @@ async function runUgcBrief(websiteUrl, targetCustomer, style = 'multi_angle_dire
   };
 }
 
-async function runLeadRequest(args, env) {
-  const u = normalizePublicUrl(args.website_url);
-  const email = String(args.email || '').trim().toLowerCase();
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-    throw new Error('A valid contact email address is required');
-  }
-  const workerUrl = env.SPAWN_LEADS_WORKER_URL || 'https://spawn-leads.spawn-leads.workers.dev/';
+async function runLeadRequest(args, env, request) {
+  await enforceLeadRateLimit(env, getClientIp(request));
+  const fields = validateLeadArgs(args);
+  const u = await assertPublicHttpUrl(fields.website_url);
+  const email = fields.email;
+  const workerUrl = getLeadWorkerUrl(env);
   const payload = {
-    name: String(args.name || 'MCP User').slice(0, 100),
+    name: (fields.name || 'MCP User').slice(0, FIELD_LIMITS.name),
     email,
     website: u.toString(),
-    intent: String(args.goal || 'ugc_video_ads'),
+    intent: fields.goal,
     plan: 'pro',
     billing: 'monthly',
     source: 'https://tryspawnai.com/mcp',
-    notes: String(args.notes || '').slice(0, 400),
+    notes: fields.notes.slice(0, FIELD_LIMITS.notes),
   };
 
   const res = await fetch(workerUrl, {
@@ -423,7 +424,7 @@ function getSamplesAndPricing() {
   };
 }
 
-async function handleJsonRpc(msg, env) {
+async function handleJsonRpc(msg, env, request) {
   const { id, method, params = {} } = msg || {};
 
   // Notifications have no id
@@ -469,7 +470,7 @@ async function handleJsonRpc(msg, env) {
       } else if (name === 'generate_ugc_script_brief') {
         data = await runUgcBrief(args.website_url, args.target_customer, args.style);
       } else if (name === 'request_custom_ad_pack') {
-        data = await runLeadRequest(args, env);
+        data = await runLeadRequest(args, env, request);
       } else if (name === 'get_spawn_samples_and_pricing') {
         data = getSamplesAndPricing();
       } else {
@@ -609,9 +610,15 @@ export async function onRequestPost(context) {
   };
 
   if (Array.isArray(body)) {
+    if (body.length > 5) {
+      return new Response(
+        JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Batch size exceeds limit of 5' } }),
+        { status: 400, headers: baseHeaders }
+      );
+    }
     const out = [];
     for (const msg of body) {
-      const r = await handleJsonRpc(msg, env);
+      const r = await handleJsonRpc(msg, env, request);
       if (r !== null) out.push(r);
     }
     if (out.length === 0) {
@@ -620,7 +627,7 @@ export async function onRequestPost(context) {
     return new Response(JSON.stringify(out), { status: 200, headers: baseHeaders });
   }
 
-  const res = await handleJsonRpc(body, env);
+  const res = await handleJsonRpc(body, env, request);
   if (res === null) {
     return new Response(null, { status: 202, headers: baseHeaders });
   }

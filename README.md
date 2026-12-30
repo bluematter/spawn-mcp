@@ -71,7 +71,9 @@ curl -s https://tryspawnai.com/mcp \
 
 ## Architecture
 
-Hosted globally on Cloudflare Pages Functions (`functions/mcp.js`) with built-in SSRF protection against private IP ranges, CORS support for browser/web MCP clients, and stateless JSON-RPC 2.0 Streamable HTTP handling.
+Hosted globally on Cloudflare Pages Functions (`functions/mcp.js`) with SSRF protection that resolves hosts and re-checks redirect hops, CORS support for browser/web MCP clients, and stateless JSON-RPC 2.0 Streamable HTTP handling.
+
+Lead intake (`request_custom_ad_pack`) reads the destination from the `SPAWN_LEADS_WORKER_URL` environment variable and rate-limits by client IP through the `LEAD_RATE_KV` KV binding (or a `LEAD_RATE_LIMITER` binding if the project is later moved to Workers).
 
 ## License
 

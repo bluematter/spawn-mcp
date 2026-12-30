@@ -1,0 +1,8 @@
+{
+  "name": "spawn-mcp",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test tests/lead-guard.test.js"
+  }
+}
